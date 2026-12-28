@@ -116,6 +116,7 @@ class HS_MSA(nn.Module):
         self.only_local_branch = only_local_branch
         self.spectral_banch = spectral_banch
         self.spatial_banch = spatial_banch
+        self.pre_attention = True
         h, w = 256 // self.heads, 320 // self.heads
 
 
@@ -208,7 +209,7 @@ class HS_MSA(nn.Module):
         x = self.mamba(x) + x
         x = self.conv_out(x.unsqueeze(1)).squeeze(1)
 
-        if self.only_local_branch:
+        if self.pre_attention and self.only_local_branch:
             x_inp = rearrange(x, 'b h w c -> b c h w')
             cA, (cH, cV, cD) = ptwt.wavedec2(x_inp, 'db1', level=1, mode='constant')
             ba, ca, ha, wa = cA.shape
@@ -292,7 +293,7 @@ class HS_MSA(nn.Module):
             out = [cA, (cH, cV, cD)]
             out = ptwt.waverec2(out, 'db1')
             out = rearrange(out, 'b c h w -> b h w c')
-        else:
+        elif self.pre_attention:
             x_inp = x
             q = self.to_q(x_inp)
             k, v = self.to_kv(x_inp).chunk(2, dim=-1)
@@ -790,8 +791,8 @@ def m2abcd(y, m, h):
 def evaluate_spectrum(nodes, coeff, wavelengths, queries, chunk_size=32):
     """Return [B,Q,H,W] images from [B,C,H,W] nodes and [B,H,W,C-1,4] coefficients.
 
-    Repeated and unsorted queries are supported. Queries at a knot return the
-    denoiser value directly, including the right endpoint of the last interval.
+    Evaluate the polynomial itself, including at knots. Use the interval on
+    the right for interior knots. Queries may repeat or be out of order.
     """
     batch, channels, height, width = nodes.shape
     if coeff.shape != (batch, height, width, channels - 1, 4):
@@ -804,16 +805,14 @@ def evaluate_spectrum(nodes, coeff, wavelengths, queries, chunk_size=32):
         raise ValueError("Supply a nonempty query vector and a positive chunk size.")
     if not torch.isfinite(q).all() or (q < w[0]).any() or (q > w[-1]).any():
         raise ValueError("Wavelength queries must lie inside the encoded range.")
+    a, b, c, d = coeff.unbind(-1)
     parts = []
     for query in q.split(chunk_size):
-        right = torch.searchsorted(w.contiguous(), query.contiguous())
-        left = (right - 1).clamp(min=0)
-        t = (query - w[left]).view(1, -1, 1, 1)
-        a, b, c, d = coeff.index_select(3, left).permute(0, 3, 1, 2, 4).unbind(-1)
-        values = ((d * t + c) * t + b) * t + a
-        at_node = (query == w[right]).view(1, -1, 1, 1)
-        parts.append(torch.where(at_node, nodes.index_select(1, right), values))
-    return torch.cat(parts, dim=1)
+        left = torch.searchsorted(w.contiguous(), query.contiguous(), right=True)
+        left = (left - 1).clamp(0, channels - 2)
+        t = query - w[left]
+        parts.append(((d[..., left] * t + c[..., left]) * t + b[..., left]) * t + a[..., left])
+    return torch.cat(parts, dim=-1).permute(0, 3, 1, 2)
 
 
 def curve_interpolation(curve, k=2):
@@ -822,7 +821,7 @@ def curve_interpolation(curve, k=2):
     return curve
 
 class CoSF(nn.Module):
-    def __init__(self, dim=28, num_iterations=1):
+    def __init__(self, dim=28, num_iterations=3):
         super(CoSF, self).__init__()
         if not 1 <= num_iterations <= 9:
             raise ValueError("Choose between one and nine unfolding stages.")
@@ -854,6 +853,13 @@ class CoSF(nn.Module):
             self.denoisers.append(
                 HPT(in_dim=dim+1, out_dim=dim, dim=dim, num_blocks=[1,1],mode=self.mode[numb]),
             )
+
+        # The native LIB model applies spatial attention once. The 28-band
+        # CAVE model also applies its original pre-attention pass.
+        if dim == 26:
+            for layer in self.denoisers.modules():
+                if isinstance(layer, HS_MSA):
+                    layer.pre_attention = False
 
         self.fusion = nn.Conv2d(dim*2, dim, 1, padding=0, bias=False)
         self.estimate_abcd = Abcd(dim=4)
@@ -902,6 +908,8 @@ class CoSF(nn.Module):
         width = y.shape[-1] - 2 * (self.dim - 1)
         if width != 256 or y.shape[-2] != 256:
             raise ValueError("The denoisers expect a 256 x 256 field of view.")
+        phi = phi.expand(y.shape[0], -1, -1, -1)
+        phi_s = phi_s.expand(y.shape[0], -1, -1)
         z, alphas, betas = self.initial_cassi(y, phi)
         z = self.z_init(z)
 
