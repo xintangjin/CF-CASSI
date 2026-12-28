@@ -1,3 +1,18 @@
+"""CF-CASSI model with one final parameter estimation module (PEM).
+
+Dependencies: PyTorch, einops, ptwt and mamba-ssm (Mamba v1).
+For a 256 x 256 scene with C encoded wavelengths and a two-pixel shift,
+y is [B, 256, 256 + 2*(C-1)]. Supply the shifted mask Phi [B,C,H,Wdet]
+and its diagonal energy Phi_s [B,H,Wdet] on the same device as y.
+
+    net = CoSF(dim=28, num_iterations=3).to(y.device)
+    nodes, coeff = net(y, (Phi, Phi_s), wavelengths.diff())
+    dense = evaluate_spectrum(nodes, coeff, wavelengths, queries)
+
+Use increasing wavelengths, in the same units as queries. The final denoiser
+provides the knot values. The PEM sees the full detector width before cropping.
+Additional wavelength queries reuse the coefficients without rerunning the network.
+"""
 import torch.nn as nn
 import torch
 import torch.nn.functional as F
@@ -5,12 +20,12 @@ import math
 import warnings
 from torch import einsum
 from einops import rearrange, repeat
-import ptwt, pywt
-from mamba_ssm import Mamba
+import ptwt
 
 class MambaLayer(nn.Module):
     def __init__(self, input_dim, output_dim, d_state=16, d_conv=4, expand=2, SSAS=None):
         super().__init__()
+        from mamba_ssm import Mamba
         self.SSAS = SSAS
         self.input_dim = input_dim
         self.output_dim = output_dim
@@ -683,7 +698,7 @@ class spectral2rgb(nn.Module):
     def forward(self, x, step=2, dim=28):
         [bs, nC, row, col] = x.shape
         x = self.mlp(x)
-        inputs = torch.zeros((bs, 3, row, col)).cuda().float()
+        inputs = x.new_zeros(bs, 3, row, col)
         inputs[:, :, :, 0:col- (dim - 1) * step] = x[:, :, :, 0:col- (dim - 1) * step]
         return inputs
 
@@ -724,7 +739,7 @@ class Abcd(nn.Module):
     def forward(self, x):
         b, w, h, c = x.shape
         # x_inp = rearrange(x, 'b w h c -> b w h c')
-        x_inp = x.cuda()
+        x_inp = x
         q = self.to_q(x_inp)
         k, v = self.to_kv(x_inp).chunk(2, dim=-1)
 
@@ -764,20 +779,42 @@ class m1(nn.Module):
         return out
 
 def m2abcd(y, m, h):
-    # y = rearrange(y, 'b c w h -> b w h c')
-    p_b, p_w, p_h, p_c = y.shape
-    n = p_c -1
-    a = y[:, :, :, :n].cuda().float()
-    b = torch.zeros(p_b, p_w, p_h, n).cuda().float()
-    c = torch.zeros(p_b, p_w, p_h, n).cuda().float()
-    d = torch.zeros(p_b, p_w, p_h, n).cuda().float()
+    """Cubic coefficients in ascending powers of the local wavelength offset."""
+    a = y[..., :-1]
+    b = (y[..., 1:] - a) / h - h * (m[..., 1:] + 2 * m[..., :-1]) / 6
+    c = m[..., :-1] / 2
+    d = (m[..., 1:] - m[..., :-1]) / (6 * h)
+    return torch.stack((a, b, c, d), dim=-1)
 
-    b = (y[:, :, :, 1:] - y[:, :, :, :-1]) / h - h * (m[:, :, :, 1:] + 2 * m[:, :, :, :-1]) / 6
-    c = m[:, :, :, :-1] / 2
-    d = (m[:, :, :, 1:] - m[:, :, :, :-1]) / (6 * h)
 
-    abcd = torch.cat([a.unsqueeze(4), b.unsqueeze(4), c.unsqueeze(4), d.unsqueeze(4)], dim=4)  # [b,w,h,c,d]
-    return abcd
+def evaluate_spectrum(nodes, coeff, wavelengths, queries, chunk_size=32):
+    """Return [B,Q,H,W] images from [B,C,H,W] nodes and [B,H,W,C-1,4] coefficients.
+
+    Repeated and unsorted queries are supported. Queries at a knot return the
+    denoiser value directly, including the right endpoint of the last interval.
+    """
+    batch, channels, height, width = nodes.shape
+    if coeff.shape != (batch, height, width, channels - 1, 4):
+        raise ValueError("Inconsistent node and coefficient shapes.")
+    w = torch.as_tensor(wavelengths, device=nodes.device, dtype=coeff.dtype)
+    q = torch.as_tensor(queries, device=nodes.device, dtype=coeff.dtype)
+    if w.shape != (channels,) or channels < 2 or not torch.isfinite(w).all() or not (w[1:] > w[:-1]).all():
+        raise ValueError("Expected one finite, increasing wavelength per band.")
+    if q.ndim != 1 or not q.numel() or chunk_size < 1:
+        raise ValueError("Supply a nonempty query vector and a positive chunk size.")
+    if not torch.isfinite(q).all() or (q < w[0]).any() or (q > w[-1]).any():
+        raise ValueError("Wavelength queries must lie inside the encoded range.")
+    parts = []
+    for query in q.split(chunk_size):
+        right = torch.searchsorted(w.contiguous(), query.contiguous())
+        left = (right - 1).clamp(min=0)
+        t = (query - w[left]).view(1, -1, 1, 1)
+        a, b, c, d = coeff.index_select(3, left).permute(0, 3, 1, 2, 4).unbind(-1)
+        values = ((d * t + c) * t + b) * t + a
+        at_node = (query == w[right]).view(1, -1, 1, 1)
+        parts.append(torch.where(at_node, nodes.index_select(1, right), values))
+    return torch.cat(parts, dim=1)
+
 
 def curve_interpolation(curve, k=2):
     b, w, h, c, d = curve.shape
@@ -787,6 +824,8 @@ def curve_interpolation(curve, k=2):
 class CoSF(nn.Module):
     def __init__(self, dim=28, num_iterations=1):
         super(CoSF, self).__init__()
+        if not 1 <= num_iterations <= 9:
+            raise ValueError("Choose between one and nine unfolding stages.")
         self.mode = ['b c h w',
                      'b w c h',
                      'b c w h',
@@ -819,8 +858,8 @@ class CoSF(nn.Module):
         self.fusion = nn.Conv2d(dim*2, dim, 1, padding=0, bias=False)
         self.estimate_abcd = Abcd(dim=4)
 
-        self.estimate_m = Abcd(dim=dim).cuda()
-        self.estimate_m1 = m1(dim=dim).cuda()
+        self.estimate_m = Abcd(dim=dim)
+        self.estimate_m1 = m1(dim=dim)
         self.delt = nn.Linear(2*dim, dim)
 
     def initial_cassi(self, y, Phi):
@@ -832,86 +871,53 @@ class CoSF(nn.Module):
         nC, step = self.dim, 2
         y = y / nC * 2
         bs,row,col = y.shape
-        y_shift = torch.zeros(bs, nC, row, col).cuda().float()
+        y_shift = y.new_zeros(bs, nC, row, col)
         for i in range(nC):
             y_shift[:, i, :, step * i:step * i + col - (nC - 1) * step] = y[:, :, step * i:step * i + col - (nC - 1) * step]
         z = self.fution_cassi_init(torch.cat([y_shift, Phi], dim=1))
         alpha, beta = self.para_estimator(self.fution(torch.cat([y_shift, Phi], dim=1)))
         return z, alpha, beta
 
-    def forward(self, y, input_mask=None,  xdiff=None, delt_x=None):
-        """
-        :param y: [b,256,310]
-        :param Phi: [b,28,256,310]
-        :param Phi_PhiT: [b,256,310]
-        :return: z_crop: [b,28,256,256]
-        """
-        Phi, Phi_s = input_mask
-        z, alphas, betas = self.initial_cassi(y, Phi)
+    def estimate_curvature(self, z, h):
+        """Predict one spectral second derivative per reconstructed band."""
+        values = z.permute(0, 2, 3, 1)
+        slopes = (values[..., 1:] - values[..., :-1]) / h
+        rhs = F.pad(6 * (slopes[..., 1:] - slopes[..., :-1]), (1, 1))
+        base = self.estimate_m(rhs)
+        features = self.estimate_m1(values)
+        return base + self.delt(torch.cat((base, features), dim=-1))
 
+    def forward(self, y, input_mask=None, xdiff=None, delt_x=None):
+        """Return recovered bands and local cubic coefficients.
 
+        xdiff contains C-1 positive wavelength spacings. The legacy delt_x
+        argument is accepted for callers that previously evaluated each knot.
+        """
+        if input_mask is None or xdiff is None:
+            raise ValueError("Supply (Phi, Phi_s) and the wavelength spacings.")
+        h = torch.as_tensor(xdiff, dtype=y.dtype, device=y.device)
+        if h.shape != (self.dim - 1,) or not torch.isfinite(h).all() or not (h > 0).all():
+            raise ValueError("Expected C-1 positive finite wavelength spacings.")
+        phi, phi_s = input_mask
+        width = y.shape[-1] - 2 * (self.dim - 1)
+        if width != 256 or y.shape[-2] != 256:
+            raise ValueError("The denoisers expect a 256 x 256 field of view.")
+        z, alphas, betas = self.initial_cassi(y, phi)
         z = self.z_init(z)
 
-        for i in range(self.num_iterations):
-            #cassi
-            alpha, beta = alphas[:, i, :, :], betas[:, i:i + 1, :, :]
-            Phi_z = A(z, Phi)
-            x = z + At(torch.div(y - Phi_z, alpha + Phi_s), Phi)
-            x = shift_back_3d(x)
-
-            #fusion rgb
-            beta_repeat = beta.repeat(1, 1, x.shape[2], x.shape[3])
-
-            z = self.denoisers[i](torch.cat([x, beta_repeat],dim=1))
-            # curve_pred = m2abcd(curve_pred_m, xdiff)
-            # curve_pred = curve_interpolation(curve_pred, k=2)
-
-            pre = z
-            pre = rearrange(pre, 'b c w h -> b w h c')
-
-            p_b, p_w, p_h, p_c = pre.shape
-            n = xdiff.size()[0]
-            h = xdiff.float()
-            h = h.repeat(p_b, p_w, p_h, 1)
-            b = torch.zeros(p_b, p_w, p_h, n + 1).cuda().float()
-            b_p = 6 * ((pre[:, :, :, 2:] - pre[:, :, :, 1:-1]) / h[:, :, :, 1:] - (
-                    (pre[:, :, :, 1:-1] - pre[:, :, :, :-2]) / h[:, :, :, :-1]))
-            b[:, :, :, 1:-1] = b_p
-
-            m = self.estimate_m(b)  # [b,w,h,c-1,4]
-            m1 = self.estimate_m1(pre)
-            m = m + self.delt(torch.cat([m, m1], dim=3))
-
-            result = m2abcd(pre, m, xdiff)
-            b1, w1, h1, c1, d1 = result.shape
-            abcd = torch.zeros([b1, w1, h1, c1 + 1, d1]).cuda()
-            abcd[:, :, :, 0, :] = result[:, :, :, 0, :]
-            abcd[:, :, :, 1:, :] = result
-            temp = abcd * delt_x
-            model_out = torch.sum(temp, -1)
-            z = rearrange(model_out, 'b w h c-> b c w h')
-
-            if i<self.num_iterations-1:
+        # Only the discrete estimates enter the next data-fidelity update.
+        for i, denoiser in enumerate(self.denoisers):
+            alpha = alphas[:, i]
+            beta = betas[:, i:i + 1]
+            residual = (y - A(z, phi)) / (alpha + phi_s)
+            x = shift_back_3d(z + At(residual, phi))
+            beta_map = beta.expand(-1, -1, x.shape[-2], x.shape[-1])
+            z = denoiser(torch.cat((x, beta_map), dim=1))
+            if i + 1 < self.num_iterations:
                 z = shift_3d(z)
-        # m = torch.linalg.solve(A, b).cuda()  # [b,w,h,c] not c-1
 
-        return z[:, :, :, 0:256], result[:, :, 0:256,:, :]
-
-#
-if __name__=="__main__":
-    from thop import profile
-    dim=28
-    model = CoSF(dim=dim, num_iterations=3).cuda()
-    input = torch.randn(1,256, 256+(dim -1)*2).cuda()
-    Phi_batch = torch.randn(1, dim, 256, 256+(dim -1)*2).cuda()
-    Phi_s_batch = torch.randn(1, 256, 256+(dim -1)*2).cuda()
-    input_mask = (Phi_batch, Phi_s_batch)
-    xi = torch.randn(dim).cuda()
-    xdiff = torch.randn(dim-1).cuda()
-    delt_x = torch.randn(1, 256, 256+(dim -1)*2, dim, 4).cuda()
-    # z = model(input, input_mask, xdiff, delt_x)
-    # print(z.shape)
-    total_ops, total_params = profile(model, inputs=(input, input_mask, xdiff, delt_x))
-    print(
-            "%s | %.2f | %.2f" % ("HPT", total_params / (1000 ** 2), total_ops / (1000 ** 3))
-        )
+        # The single final PEM and the band values both receive dense supervision.
+        curvature = self.estimate_curvature(z, h)
+        nodes = z[..., :width]
+        coeff = m2abcd(nodes.permute(0, 2, 3, 1), curvature[:, :, :width], h)
+        return nodes, coeff
